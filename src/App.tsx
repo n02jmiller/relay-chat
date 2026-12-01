@@ -4,14 +4,14 @@ import {
   ArrowLeft, ArrowUpRight, AudioLines, CheckCheck,
   ChevronDown, Download, Headphones, LogOut, Mic, MicOff, MoreHorizontal, Phone,
   Plus, Search, Send, ShieldCheck, Smile, UserPlus, Video, VideoOff,
-  X,
+  X, Bell,
 } from 'lucide-react';
 
-type User = { id: string; name: string; email: string; online?: boolean; lastSeen?: string };
+type User = { id: string; name: string; email: string; avatar?: string; online?: boolean; lastSeen?: string };
 type Group = { id: string; name: string; memberIds: string[]; createdAt: string };
 type ChatTarget = { id: string; name: string; email?: string; online?: boolean; group?: boolean; memberIds?: string[] };
 type Message = { id: string; senderId: string; recipientId: string; groupId?: string; text: string; createdAt: string };
-type CallState = { peer: User; phase: 'incoming' | 'outgoing' | 'active'; mode: 'audio' | 'video'; offer?: RTCSessionDescriptionInit; groupCall?: { groupId: string; name: string; roomId: string } };
+type CallState = { peer: User; phase: 'incoming' | 'outgoing' | 'active'; mode: 'audio' | 'video'; offer?: RTCSessionDescriptionInit; groupCall?: { groupId: string; name: string; roomId: string; mode: 'audio' | 'video' } };
 
 const tokenKey = 'relay-token';
 const initials = (name: string) => name.split(/\s+/).slice(0, 2).map((part) => part[0]).join('').toUpperCase();
@@ -129,8 +129,9 @@ export default function App() {
       refreshPeople();
     });
     client.on('call:offer', ({ from, offer, mode }: { from: User; offer: RTCSessionDescriptionInit; mode?: 'audio' | 'video' }) => setCall({ peer: from, phase: 'incoming', mode: mode || 'audio', offer }));
-    client.on('call:groupInvite', ({ from, groupId, groupName, roomId }: { from: User; groupId: string; groupName: string; roomId: string }) => {
-      setCall({ peer: from, phase: 'incoming', mode: 'video', groupCall: { groupId, name: groupName, roomId } });
+    client.on('call:groupInvite', ({ from, groupId, groupName, roomId, mode }: { from: User; groupId: string; groupName: string; roomId: string; mode?: 'audio' | 'video' }) => {
+      const callMode = mode === 'audio' ? 'audio' : 'video';
+      setCall({ peer: from, phase: 'incoming', mode: callMode, groupCall: { groupId, name: groupName, roomId, mode: callMode } });
     });
     client.on('call:answer', async ({ answer }: { answer: RTCSessionDescriptionInit }) => {
       const connection = peerConnection.current;
@@ -335,12 +336,51 @@ export default function App() {
     localStream.current?.getVideoTracks().forEach((track) => { track.enabled = !next; });
   }
 
-  function startGroupVideoCall(group: Group) {
+  function startGroupCall(group: Group, mode: 'audio' | 'video') {
     if (!socket || !me) return;
     const roomId = `Relay-${crypto.randomUUID()}`;
-    const target = { groupId: group.id, name: group.name, roomId };
-    socket.emit('call:groupInvite', { groupId: group.id, roomId });
-    setCall({ peer: me, phase: 'active', mode: 'video', groupCall: target });
+    const target = { groupId: group.id, name: group.name, roomId, mode };
+    socket.emit('call:groupInvite', { groupId: group.id, roomId, mode });
+    setCall({ peer: me, phase: 'active', mode, groupCall: target });
+  }
+
+  async function enableNotifications() {
+    if (!('Notification' in window) || !('serviceWorker' in navigator)) {
+      setAuthError('This browser does not support Relay notifications.'); return;
+    }
+    const permission = await Notification.requestPermission();
+    if (permission !== 'granted') { setAuthError('Notifications are blocked. You can enable them in browser settings.'); return; }
+    try {
+      const registration = await navigator.serviceWorker.ready;
+      const { publicKey } = await request<{ publicKey: string }>('/api/notifications/vapid-public-key', token);
+      if (!publicKey) { setAuthError('Background push keys are not configured on the server yet.'); return; }
+      const existing = await registration.pushManager.getSubscription();
+      const subscription = existing || await registration.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(publicKey).buffer as ArrayBuffer,
+      });
+      await request('/api/notifications/subscribe', token, subscription.toJSON());
+      setAuthError('Relay notifications are enabled.');
+    } catch (error) { setAuthError(error instanceof Error ? error.message : 'Could not enable notifications'); }
+  }
+
+  async function updateAvatar(file: File) {
+    if (!file.type.startsWith('image/')) { setAuthError('Choose an image file.'); return; }
+    const bitmap = await createImageBitmap(file);
+    const maxSize = 320;
+    const scale = Math.min(1, maxSize / Math.max(bitmap.width, bitmap.height));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(bitmap.width * scale); canvas.height = Math.round(bitmap.height * scale);
+    const context = canvas.getContext('2d');
+    if (!context) { bitmap.close(); return; }
+    context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    const avatar = canvas.toDataURL('image/jpeg', 0.82);
+    try {
+      const result = await request<{ user: User }>('/api/profile/avatar', token, { avatar });
+      setMe(result.user);
+      setPeople((current) => current.map((person) => person.id === result.user.id ? { ...person, ...result.user } : person));
+    } catch (error) { setAuthError(error instanceof Error ? error.message : 'Could not update profile picture'); }
+    finally { bitmap.close(); }
   }
 
   if (!me) return (
@@ -383,7 +423,7 @@ export default function App() {
       <aside className="rail">
         <div className="brand rail-brand"><span className="brand-icon">r</span><span>relay</span></div>
         <div className="rail-tools"><button className="rail-active" title="Messages" onClick={() => { setSelected(null); setMobileChat(false); }}><AudioLines size={20}/></button><button title="People" onClick={() => document.querySelector<HTMLInputElement>('.search-box input')?.focus()}><UserPlus size={19}/></button></div>
-        <div className="rail-bottom"><button className="avatar rail-avatar" title={me.name}>{initials(me.name)}</button></div>
+        <div className="rail-bottom"><label className="profile-photo-control" title="Change profile picture"><Avatar user={me} name={me.name} className="rail-avatar"/><input type="file" accept="image/*" onChange={(event) => { const file = event.target.files?.[0]; if (file) void updateAvatar(file); }}/></label></div>
       </aside>
       <aside className="inbox">
         <header className="inbox-header"><div><div className="section-label">YOUR SPACE</div><h2>Messages <span>{conversationTargets.length}</span></h2></div><div className="inbox-header-actions"><button className={`icon-button ${canInstall ? 'install-ready' : ''}`} title="Install Relay" onClick={installApp}><Download size={17}/></button><button className="icon-button compose-button" title="Create group chat" onClick={() => setGroupModal(true)}><Plus size={18}/></button></div></header>
@@ -395,12 +435,12 @@ export default function App() {
             const recent = lastMessages.get(target.id);
             const memberCount = target.memberIds?.length || 0;
             return <button key={target.id} className={`contact ${selected?.id === target.id ? 'contact-selected' : ''}`} onClick={() => { setSelected(target); setMobileChat(true); }}>
-              <div className={`avatar avatar-${index % 5} ${target.group ? 'group-avatar' : ''}`}>{initials(target.name)}{!target.group && <i className={target.online ? 'online-dot' : 'offline-dot'}/>}</div>
+              <Avatar user={target.group ? undefined : people.find((person) => person.id === target.id)} name={target.name} className={`avatar-${index % 5} ${target.group ? 'group-avatar' : ''}`}/>
               <div className="contact-copy"><div className="contact-top"><strong>{target.name}</strong><time>{recent ? clock(recent.createdAt) : ''}</time></div><p>{recent ? recent.text : target.group ? `${memberCount} people` : target.online ? 'Around now' : 'Say hello'}</p></div>
             </button>;
           }) : <div className="empty-people"><div className="empty-icon"><UserPlus size={19}/></div><strong>No conversations yet</strong><p>Share Relay with someone and their account will appear here.</p></div>}
         </div>
-        <div className="inbox-bottom"><div className="profile-row"><div className="avatar avatar-me">{initials(me.name)}<i className="online-dot"/></div><div className="profile-copy"><strong>{me.name}</strong><span>Available</span></div><button className="icon-button profile-menu" title="Sign out" onClick={signOut}><LogOut size={17}/></button></div></div>
+        <div className="inbox-bottom"><div className="profile-row"><label className="profile-photo-control"><Avatar user={me} name={me.name} className="avatar-me"/><input type="file" accept="image/*" onChange={(event) => { const file = event.target.files?.[0]; if (file) void updateAvatar(file); }}/><i className="online-dot"/></label><div className="profile-copy"><strong>{me.name}</strong><span>Available</span></div><button className="icon-button profile-menu" title="Enable notifications" onClick={() => void enableNotifications()}><Bell size={17}/></button><button className="icon-button profile-menu" title="Sign out" onClick={signOut}><LogOut size={17}/></button></div></div>
       </aside>
       <section className="conversation">
         {selected ? <>
@@ -408,7 +448,7 @@ export default function App() {
             <button className="icon-button back-button" onClick={() => setMobileChat(false)} title="Back to messages"><ArrowLeft size={18}/></button>
             <div className={`avatar conversation-avatar ${selected.group ? 'group-avatar' : ''}`}>{initials(selected.name)}{!selected.group && <i className={selected.online ? 'online-dot' : 'offline-dot'}/>}</div>
             <div className="conversation-person"><h2>{selected.name}</h2><span>{selected.group ? `${selected.memberIds?.length || 0} members` : <><i className={selected.online ? 'status-dot' : 'status-dot away'}/>{selected.online ? 'Online now' : 'Away'}</>}</span></div>
-            <div className="conversation-actions">{selected.group ? <button className="icon-button call-action" title="Start group video chat" onClick={() => { const group = groups.find((candidate) => candidate.id === selected.id); if (group) startGroupVideoCall(group); }} disabled={!!call}><Video size={18}/></button> : <><button className="icon-button call-action" title="Start voice call" onClick={() => { const peer = people.find((person) => person.id === selected.id); if (peer) void startCall(peer, 'audio'); }} disabled={!!call}><Phone size={18}/></button><button className="icon-button call-action" title="Start video call" onClick={() => { const peer = people.find((person) => person.id === selected.id); if (peer) void startCall(peer, 'video'); }} disabled={!!call}><Video size={18}/></button></>}<button className="icon-button" title="More options"><MoreHorizontal size={19}/></button></div>
+            <div className="conversation-actions">{selected.group ? <>{(() => { const group = groups.find((candidate) => candidate.id === selected.id); return group ? <><button className="icon-button call-action" title="Start group voice call" onClick={() => startGroupCall(group, 'audio')} disabled={!!call}><Phone size={18}/></button><button className="icon-button call-action" title="Start group video chat" onClick={() => startGroupCall(group, 'video')} disabled={!!call}><Video size={18}/></button></> : null; })()}</> : <><button className="icon-button call-action" title="Start voice call" onClick={() => { const peer = people.find((person) => person.id === selected.id); if (peer) void startCall(peer, 'audio'); }} disabled={!!call}><Phone size={18}/></button><button className="icon-button call-action" title="Start video call" onClick={() => { const peer = people.find((person) => person.id === selected.id); if (peer) void startCall(peer, 'video'); }} disabled={!!call}><Video size={18}/></button></>}<button className="icon-button" title="More options"><MoreHorizontal size={19}/></button></div>
           </header>
           <div className="message-area" ref={messagesArea} onScroll={handleMessageScroll}>
             <div className="thread-intro"><div className={`avatar intro-avatar ${selected.group ? 'group-avatar' : ''}`}>{initials(selected.name)}</div><h3>{selected.group ? selected.name : `You and ${selected.name.split(' ')[0]}`}</h3><p>{selected.group ? `${selected.memberIds?.length || 0} people in this conversation.` : 'This is the beginning of something good.'}</p><span>{selected.group ? 'GROUP CONVERSATION' : 'DIRECT CONVERSATION'}</span></div>
@@ -423,7 +463,7 @@ export default function App() {
                 return <div key={message.id} className={`message-row ${own ? 'message-own' : ''} ${grouped ? 'message-grouped' : ''}`}>
                   {!own && !grouped && <div className="avatar message-avatar">{initials(senderName)}</div>}
                   {!own && grouped && <div className="avatar-spacer"/>}
-                  <div className="message-content"><div className="message-bubble">{message.text}</div><div className="message-meta">{!grouped && <span>{senderName} · </span>}{clock(message.createdAt)} {own && <CheckCheck size={13} className="read-check"/>}</div></div>
+                  <div className="message-content"><div className="message-bubble">{renderMessageText(message.text)}</div><div className="message-meta">{!grouped && <span>{senderName} · </span>}{clock(message.createdAt)} {own && <CheckCheck size={13} className="read-check"/>}</div></div>
                 </div>;
               })}
               <div ref={messagesEnd}/>
@@ -438,10 +478,29 @@ export default function App() {
         {selected ? <><div className="person-card"><div className={`avatar person-avatar ${selected.group ? 'group-avatar' : ''}`}>{initials(selected.name)}{!selected.group && <i className={selected.online ? 'online-dot' : 'offline-dot'}/>}</div><h2>{selected.name}</h2><span>{selected.group ? `${selected.memberIds?.length || 0} members` : selected.email}</span>{!selected.group && <div className="person-presence"><i className={selected.online ? 'status-dot' : 'status-dot away'}/>{selected.online ? 'Available to chat' : 'Not online right now'}</div>}<div className="person-shortcuts">{!selected.group && <button onClick={() => { const peer = people.find((person) => person.id === selected.id); if (peer) void startCall(peer, 'video'); }} disabled={!!call}><Video size={17}/><span>Video</span></button>}<button onClick={() => document.querySelector<HTMLInputElement>('.composer input')?.focus()}><Send size={16}/><span>Message</span></button></div></div><div className="details-divider"/><div className="details-section"><div className="details-heading">{selected.group ? 'People' : 'Shared space'}</div>{selected.group ? <div className="group-member-list">{selected.memberIds?.map((memberId) => { const member = memberId === me.id ? me : people.find((person) => person.id === memberId); return member ? <div className="group-member" key={memberId}><div className="avatar">{initials(member.name)}</div><span>{member.name}{memberId === me.id ? ' (you)' : ''}</span></div> : null; })}</div> : <div className="shared-empty"><div className="shared-icon"><Headphones size={17}/></div><p>Your calls together<br/>will show up here.</p></div>}</div><div className="details-bottom"><span><ShieldCheck size={14}/> PRIVATE CONVERSATION</span></div></> : <div className="details-quiet"><div className="quiet-line"/><p>Your closest circles,<br/>without the noise.</p><span>MESSAGES / CALLS / PEOPLE</span></div>}
       </aside>
       {call && !call.groupCall && <div className="call-overlay" role="dialog" aria-modal="true" aria-label={`${call.mode} call`}><div className={`call-window ${call.mode === 'video' ? 'video-call-window' : ''}`}><button className="icon-button call-close" onClick={() => finishCall(true)} title="End call"><X size={18}/></button>{call.mode === 'video' ? <div className="video-stage"><video ref={remoteVideo} autoPlay playsInline/><video ref={localVideo} autoPlay muted playsInline className="local-video"/>{call.phase !== 'active' && <div className="video-placeholder"><div className="avatar call-avatar">{initials(call.peer.name)}</div><span>{call.phase === 'incoming' ? 'Incoming video call' : 'Connecting video…'}</span></div>}</div> : <div className="call-orbit"><div className="avatar call-avatar">{initials(call.peer.name)}</div><span className="call-pulse"/></div>}<span className="call-label">{call.mode === 'video' ? 'VIDEO CALL' : call.phase === 'incoming' ? 'INCOMING VOICE CALL' : call.phase === 'outgoing' ? 'REACHING OUT' : 'VOICE CONNECTION'}</span><h2>{call.peer.name}</h2><p>{call.phase === 'incoming' ? `is calling you${call.mode === 'video' ? ' with video' : ''}` : call.phase === 'outgoing' ? 'Waiting for them to pick up…' : 'You’re connected'}</p>{call.mode === 'audio' && <div className="call-wave"><i/><i/><i/><i/><i/><i/><i/><i/><i/><i/><i/></div>}<div className="call-controls">{call.phase === 'incoming' ? <><button className="decline-call" title="Decline call" onClick={() => finishCall(true)}><Phone size={18}/></button><button className="accept-call" title="Accept call" onClick={acceptCall}><Phone size={18}/></button></> : <>{call.mode === 'video' && <button className={`mute-call ${cameraOff ? 'is-muted' : ''}`} title={cameraOff ? 'Turn camera on' : 'Turn camera off'} onClick={toggleCamera}>{cameraOff ? <VideoOff size={19}/> : <Video size={19}/>}</button>}<button className={`mute-call ${muted ? 'is-muted' : ''}`} title={muted ? 'Unmute microphone' : 'Mute microphone'} onClick={toggleMute}>{muted ? <MicOff size={19}/> : <Mic size={19}/>}</button><button className="decline-call" title="End call" onClick={() => finishCall(true)}><Phone size={18}/></button></>}</div><span className="call-encryption"><ShieldCheck size={13}/> PEER-TO-PEER {call.mode === 'video' ? 'VIDEO' : 'AUDIO'}</span></div></div>}
-      {call?.groupCall && <div className="call-overlay" role="dialog" aria-modal="true" aria-label="Group video call"><div className="group-video-window"><header><div><span className="call-label">GROUP VIDEO CHAT</span><h2>{call.groupCall.name}</h2><p>{call.phase === 'incoming' ? `${call.peer.name} invited you` : 'Video is hosted by Jitsi Meet'}</p></div><button className="icon-button" onClick={() => call.phase === 'incoming' ? setCall(null) : finishCall(true)} title={call.phase === 'incoming' ? 'Decline invite' : 'Leave group call'}><X size={18}/></button></header>{call.phase === 'incoming' ? <div className="group-call-invite"><div className="avatar call-avatar">{initials(call.peer.name)}</div><button className="decline-call" title="Decline group call" onClick={() => setCall(null)}><Phone size={18}/></button><button className="accept-call" title="Join group call" onClick={acceptCall}><Video size={18}/></button></div> : <iframe className="group-video-frame" title={`Group call: ${call.groupCall.name}`} src={`https://meet.jit.si/${call.groupCall.roomId}#userInfo.displayName=${encodeURIComponent(me.name)}&config.prejoinPageEnabled=false`} allow="camera; microphone; fullscreen; display-capture; autoplay" referrerPolicy="no-referrer"/>}<span className="call-encryption">GROUP VIDEO HOSTED BY JITSI MEET. ANYONE WITH THE ROOM LINK MAY JOIN.</span></div></div>}
-      <audio ref={remoteAudio} autoPlay/>
       {groupModal && <div className="call-overlay" role="dialog" aria-modal="true" aria-label="Create group chat"><form className="group-modal" onSubmit={createGroup}><button type="button" className="icon-button call-close" onClick={() => setGroupModal(false)} title="Close"><X size={18}/></button><span className="section-label">MAKE A LITTLE ROOM</span><h2>New group</h2><label className="group-name-label">Group name<input value={groupName} onChange={(event) => setGroupName(event.target.value)} minLength={2} maxLength={60} placeholder="Sunday crew" required/></label><div className="group-picker-label">Add people <span>{groupMembers.length} selected</span></div><div className="group-picker">{people.map((person) => <label className="group-option" key={person.id}><input type="checkbox" checked={groupMembers.includes(person.id)} onChange={(event) => setGroupMembers((current) => event.target.checked ? [...current, person.id] : current.filter((id) => id !== person.id))}/><span className="avatar">{initials(person.name)}</span><span>{person.name}</span><small>{person.email}</small></label>)}</div><button className="primary-button group-submit" disabled={groupName.trim().length < 2 || groupMembers.length === 0}>Create group <ArrowUpRight size={17}/></button></form></div>}
       {authError && me && <div className="toast" role="status">{authError}<button onClick={() => setAuthError('')} aria-label="Dismiss"><X size={15}/></button></div>}
     </main>
   );
+}
+
+function Avatar({ user, name, className = '' }: { user?: User; name?: string; className?: string }) {
+  const label = user?.name || name || '';
+  return user?.avatar
+    ? <img className={`avatar ${className}`} src={user.avatar} alt={label}/>
+    : <div className={`avatar ${className}`}>{initials(label)}</div>;
+}
+
+function renderMessageText(text: string) {
+  const parts = text.split(/(https?:\/\/[^\s]+)/gi);
+  return parts.map((part, index) => /^https?:\/\/[^\s]+$/i.test(part)
+    ? <a key={index} href={part} target="_blank" rel="noopener noreferrer">{part}</a>
+    : <span key={index}>{part}</span>);
+}
+
+function urlBase64ToUint8Array(base64String: string) {
+  const padding = '='.repeat((4 - base64String.length % 4) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const raw = atob(base64);
+  return Uint8Array.from([...raw].map((character) => character.charCodeAt(0)));
 }

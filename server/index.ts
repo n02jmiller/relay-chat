@@ -7,8 +7,10 @@ import { createServer } from 'node:http';
 import { Server, Socket } from 'socket.io';
 import bcrypt from 'bcryptjs';
 import { Pool } from 'pg';
+import webPush from 'web-push';
 
-type StoredUser = { id: string; name: string; email: string; passwordHash: string; createdAt: string };
+type PushSubscription = { endpoint: string; keys: { p256dh: string; auth: string } };
+type StoredUser = { id: string; name: string; email: string; passwordHash: string; createdAt: string; avatar?: string; pushSubscriptions?: PushSubscription[] };
 type GroupConversation = { id: string; name: string; memberIds: string[]; createdAt: string };
 type ChatMessage = { id: string; senderId: string; recipientId: string; groupId?: string; text: string; createdAt: string };
 type Database = { users: StoredUser[]; messages: ChatMessage[]; groups: GroupConversation[] };
@@ -21,6 +23,11 @@ const port = Number(process.env.PORT || 3001);
 const isProduction = process.env.NODE_ENV === 'production';
 const clientBuild = path.resolve(here, '..', 'dist');
 const pool = process.env.DATABASE_URL ? new Pool({ connectionString: process.env.DATABASE_URL, ssl: { rejectUnauthorized: false } }) : null;
+
+const vapidPublicKey = process.env.VAPID_PUBLIC_KEY;
+const vapidPrivateKey = process.env.VAPID_PRIVATE_KEY;
+const vapidSubject = process.env.VAPID_SUBJECT || 'mailto:admin@relay-chat.com';
+if (vapidPublicKey && vapidPrivateKey) webPush.setVapidDetails(vapidSubject, vapidPublicKey, vapidPrivateKey);
 
 if (isProduction && !process.env.RELAY_TOKEN_SECRET) {
   throw new Error('RELAY_TOKEN_SECRET must be set in production.');
@@ -62,7 +69,7 @@ async function initializeStorage() {
   }
 }
 function publicUser(user: StoredUser) {
-  return { id: user.id, name: user.name, email: user.email };
+  return { id: user.id, name: user.name, email: user.email, avatar: user.avatar || '' };
 }
 function signToken(userId: string) {
   const payload = Buffer.from(JSON.stringify({ userId, expiresAt: Date.now() + 1000 * 60 * 60 * 24 * 14 })).toString('base64url');
@@ -161,6 +168,37 @@ app.get('/api/messages/:peerId', requireUser, (request, response) => {
   response.json({ messages, hasMore });
 });
 
+app.post('/api/notifications/subscribe', requireUser, async (request, response) => {
+  const user = response.locals.user as StoredUser;
+  const subscription = request.body;
+  if (!subscription || typeof subscription.endpoint !== 'string') { response.status(400).json({ error: 'Invalid subscription data.' }); return; }
+  const pushSubscription: PushSubscription = { endpoint: subscription.endpoint, keys: { p256dh: subscription.keys.p256dh, auth: subscription.keys.auth } };
+  user.pushSubscriptions = [...(user.pushSubscriptions || []).filter((sub) => sub.endpoint !== pushSubscription.endpoint), pushSubscription];
+  await saveDatabase();
+  response.json({ success: true });
+});
+app.post('/api/notifications/send', requireUser, (request, response) => {
+  const user = response.locals.user as StoredUser;
+  const { title, body, url, tag } = request.body;
+  if (typeof title !== 'string' || typeof body !== 'string') { response.status(400).json({ error: 'Title and body are required.' }); return; }
+  sendPushToUsers([user.id], { title, body, url, tag });
+  response.json({ success: true });
+});
+app.get('/api/notifications/vapid-public-key', requireUser, (request, response) => {
+  response.json({ publicKey: vapidPublicKey || '' });
+});
+app.post('/api/profile/avatar', requireUser, async (request, response) => {
+  const user = response.locals.user as StoredUser;
+  const avatar = typeof request.body.avatar === 'string' ? request.body.avatar : '';
+  if (avatar && (!avatar.startsWith('data:image/') || avatar.length > 600000)) {
+    response.status(400).json({ error: 'Choose a valid image smaller than 400 KB.' });
+    return;
+  }
+  user.avatar = avatar;
+  await saveDatabase();
+  response.json({ user: publicUser(user) });
+});
+
 if (isProduction) {
   app.use(express.static(clientBuild, { index: false }));
   app.use((request, response, next) => {
@@ -205,20 +243,48 @@ io.on('connection', (rawSocket) => {
     try { await saveDatabase(); } catch { acknowledge?.({ error: 'Could not save your message. Please try again.' }); return; }
     const recipients = group ? group.memberIds : [userId, recipientId as string];
     for (const recipient of recipients) io.to(`user:${recipient}`).emit('message:new', message);
+    const sender = database.users.find((user) => user.id === userId);
+    const recipientIds = group ? group.memberIds.filter((id) => id !== userId) : [recipientId as string];
+    void sendPushToUsers(recipientIds, {
+      title: sender ? sender.name : 'Relay',
+      body: group ? `${group.name}: ${text.slice(0, 180)}` : text.slice(0, 180),
+      url: '/',
+      tag: groupId ? `relay-message-${groupId}` : `relay-message-${userId}`,
+    });
     acknowledge?.({ message });
   });
-  socket.on('call:offer', (payload: { to?: unknown; offer?: unknown; mode?: unknown }) => relayToPeer(socket, 'call:offer', payload?.to, { offer: payload?.offer, mode: payload?.mode === 'video' ? 'video' : 'audio' }));
+  socket.on('call:offer', (payload: { to?: unknown; offer?: unknown; mode?: unknown }) => {
+    relayToPeer(socket, 'call:offer', payload?.to, { offer: payload?.offer, mode: payload?.mode === 'video' ? 'video' : 'audio' });
+    const sender = database.users.find((user) => user.id === userId);
+    if (typeof payload?.to === 'string' && sender) {
+      void sendPushToUsers([payload.to], {
+        title: `${sender.name} is calling`,
+        body: payload?.mode === 'video' ? 'Incoming video call on Relay' : 'Incoming voice call on Relay',
+        url: '/',
+        tag: `relay-call-${userId}`,
+      });
+    }
+  });
   socket.on('call:answer', (payload: { to?: unknown; answer?: unknown }) => relayToPeer(socket, 'call:answer', payload?.to, { answer: payload?.answer }));
   socket.on('call:ice', (payload: { to?: unknown; candidate?: unknown }) => relayToPeer(socket, 'call:ice', payload?.to, { candidate: payload?.candidate }));
   socket.on('call:end', (payload: { to?: unknown }) => relayToPeer(socket, 'call:end', payload?.to));
-  socket.on('call:groupInvite', (payload: { groupId?: unknown; roomId?: unknown }) => {
+  socket.on('call:groupInvite', (payload: { groupId?: unknown; roomId?: unknown; mode?: unknown }) => {
     const group = database.groups.find((candidate) => candidate.id === payload?.groupId && candidate.memberIds.includes(userId));
     const roomId = typeof payload?.roomId === 'string' && /^Relay-[a-f0-9-]{36}$/i.test(payload.roomId) ? payload.roomId : null;
     const sender = database.users.find((candidate) => candidate.id === userId);
     if (!group || !roomId || !sender) return;
+    const mode = payload?.mode === 'audio' ? 'audio' : 'video';
     for (const memberId of group.memberIds) {
-      if (memberId !== userId) io.to(`user:${memberId}`).emit('call:groupInvite', { from: publicUser(sender), groupId: group.id, groupName: group.name, roomId });
+      if (memberId !== userId) {
+        io.to(`user:${memberId}`).emit('call:groupInvite', { from: publicUser(sender), groupId: group.id, groupName: group.name, roomId, mode });
+      }
     }
+    void sendPushToUsers(group.memberIds.filter((memberId) => memberId !== userId), {
+      title: `${sender.name} started a ${mode === 'audio' ? 'group voice call' : 'group video call'}`,
+      body: `Join ${group.name} on Relay`,
+      url: '/',
+      tag: `relay-group-call-${group.id}`,
+    });
   });
   socket.on('disconnect', () => {
     const current = activeSockets.get(userId);
@@ -234,3 +300,18 @@ initializeStorage().then(() => {
   console.error('Could not initialize persistent storage:', error);
   process.exit(1);
 });
+async function sendPushToUsers(userIds: string[], payload: { title: string; body: string; url?: string; tag?: string }) {
+  if (!vapidPublicKey || !vapidPrivateKey) return;
+  const recipients = database.users.filter((user) => userIds.includes(user.id));
+  await Promise.allSettled(recipients.flatMap((user) => (user.pushSubscriptions || []).map(async (subscription) => {
+    try {
+      await webPush.sendNotification(subscription, JSON.stringify(payload));
+    } catch (error) {
+      const statusCode = typeof error === 'object' && error && 'statusCode' in error ? (error as { statusCode?: number }).statusCode : undefined;
+      if (statusCode === 404 || statusCode === 410) {
+        user.pushSubscriptions = (user.pushSubscriptions || []).filter((candidate) => candidate.endpoint !== subscription.endpoint);
+        await saveDatabase();
+      }
+    }
+  })));
+}
