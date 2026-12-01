@@ -42,7 +42,7 @@ function loadDatabase(): Database {
 const database = loadDatabase();
 let saveQueue = Promise.resolve();
 function saveDatabase() {
-  if (pool) {
+  if (pool && postgresStorageActive) {
     saveQueue = saveQueue.catch(() => undefined).then(async () => {
       await pool.query(
         'INSERT INTO relay_state (state_key, payload) VALUES ($1, $2::jsonb) ON CONFLICT (state_key) DO UPDATE SET payload = EXCLUDED.payload',
@@ -97,7 +97,7 @@ function requireUser(request: express.Request, response: express.Response, next:
 }
 const app = express();
 app.use(express.json({ limit: '1mb' }));
-app.get('/api/health', (request, response) => response.json({ status: 'ok', persistentStorage: Boolean(pool) || !isProduction }));
+app.get('/api/health', (request, response) => response.json({ status: 'ok', persistentStorage: postgresStorageActive || (!isProduction && !pool) }));
 app.post('/api/register', async (request, response) => {
   const name = typeof request.body.name === 'string' ? request.body.name.trim().replace(/\s+/g, ' ') : '';
   const email = typeof request.body.email === 'string' ? request.body.email.trim().toLowerCase() : '';
@@ -294,11 +294,11 @@ io.on('connection', (rawSocket) => {
   });
 });
 
-initializeStorage().then(() => {
+initializeStorage().catch(async (error: unknown) => {
+  console.error('Could not initialize persistent storage, falling back to local JSON:', error);
+  postgresStorageActive = false;
+}).then(() => {
   httpServer.listen(port, () => console.log(`Relay API and signaling server listening on http://localhost:${port}`));
-}).catch((error: unknown) => {
-  console.error('Could not initialize persistent storage:', error);
-  process.exit(1);
 });
 async function sendPushToUsers(userIds: string[], payload: { title: string; body: string; url?: string; tag?: string }) {
   if (!vapidPublicKey || !vapidPrivateKey) return;
