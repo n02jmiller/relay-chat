@@ -7,7 +7,7 @@ import { createServer } from 'node:http';
 import { Server, Socket } from 'socket.io';
 import bcrypt from 'bcryptjs';
 import { Pool } from 'pg';
-import webPush from 'web-push';
+import * as webPush from 'web-push';
 
 type PushSubscription = { endpoint: string; keys: { p256dh: string; auth: string } };
 type StoredUser = { id: string; name: string; email: string; passwordHash: string; createdAt: string; avatar?: string; pushSubscriptions?: PushSubscription[] };
